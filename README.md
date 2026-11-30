@@ -49,7 +49,13 @@ make defconfig
 make package/luci-app-usb-eject/compile V=s
 ```
 
-The [build workflow](.github/workflows/build.yml) uses OpenWrt’s SDK action.
-It produces the APK and SHA-256 checksum as build artifacts. Release tags
-identify the source used for the APK. Run local tests with
+The [build workflow](.github/workflows/build.yml) verifies the OpenWrt 25.12.6
+SDK download and uses its APK package builder to bundle the LuCI and Python
+files. Rebuild a tagged release on Linux with:
+
+```sh
+sudo ./scripts/build-apk.sh /path/to/sdk/staging_dir/host/bin/apk dist
+```
+
+Release tags identify the source used for the APK. Run local tests with
 `python3 -m unittest discover -s tests -v`.
