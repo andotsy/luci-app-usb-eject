@@ -1,0 +1,7 @@
+{
+	"luci-app-usb-eject": {
+		"description": "Check USB disk status and manage its safe removal",
+		"read": { "ubus": { "usb-eject": [ "status" ] } },
+		"write": { "ubus": { "usb-eject": [ "eject", "restore" ] } }
+	}
+}

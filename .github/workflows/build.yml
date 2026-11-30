@@ -1,0 +1,46 @@
+name: Build OpenWrt APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4.3.0
+        with:
+          persist-credentials: false
+      - name: Test disk selection and restore
+        run: python3 -m unittest discover -s tests -v
+      - name: Check LuCI JavaScript
+        run: node --check luci-app-usb-eject/htdocs/luci-static/resources/view/system/usb-eject.js
+      - name: Build with OpenWrt SDK
+        uses: openwrt/gh-action-sdk@f5813d30eeef3534b58ac7e79c5d8842b6035434
+        env:
+          ARCH: x86_64-25.12.6
+          PACKAGES: luci-app-usb-eject
+      - name: Prepare release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          version=$(awk -F':=' '$1 == "PKG_VERSION" { print $2 }' luci-app-usb-eject/Makefile)
+          release=$(awk -F':=' '$1 == "PKG_RELEASE" { print $2 }' luci-app-usb-eject/Makefile)
+          mapfile -t packages < <(find bin/packages -type f -name "luci-app-usb-eject-$version-r$release.apk")
+          test "${#packages[@]}" -eq 1
+          cp "${packages[0]}" dist/
+          (cd dist && sha256sum ./*.apk > SHA256SUMS)
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: openwrt-25.12-apk
+          path: dist/
+          if-no-files-found: error

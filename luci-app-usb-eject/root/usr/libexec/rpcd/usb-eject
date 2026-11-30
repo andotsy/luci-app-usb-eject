@@ -1,0 +1,489 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+"""Discover and safely detach USB storage through LuCI."""
+
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+
+
+STATE = Path("/etc/usb-eject/session.json")
+ERROR = Path("/var/run/usb-eject-error.json")
+LOCK = Path("/var/lock/usb-eject.lock")
+SYS_BLOCK = Path("/sys/class/block")
+DOCKER = "/usr/bin/docker"
+SAMBA = "/etc/init.d/samba4"
+SYSTEM_MOUNTS = tuple(map(Path, (
+    "/bin", "/boot", "/dev", "/etc", "/lib", "/overlay", "/proc",
+    "/rom", "/run", "/sbin", "/sys", "/tmp", "/usr", "/var",
+)))
+
+
+class EjectError(Exception):
+    pass
+
+
+def run(*args, timeout=8, check=True):
+    result = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
+    if check and result.returncode:
+        detail = (result.stderr or result.stdout).strip()[:400]
+        raise EjectError(detail or f"{Path(args[0]).name} {args[1]} failed ({result.returncode}).")
+    return result
+
+
+def unescape_path(value):
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), value)
+
+
+def mounts(pid="self"):
+    with open(f"/proc/{pid}/mountinfo") as info:
+        for line in info:
+            row = line.split()
+            separator = row.index("-")
+            yield {
+                "number": row[2], "root": unescape_path(row[3]),
+                "target": unescape_path(row[4]), "source": unescape_path(row[separator + 2]),
+            }
+
+
+def block_path(name):
+    if not re.fullmatch(r"[a-zA-Z0-9_.+-]+", name) or name in (".", ".."):
+        raise EjectError("Invalid block device name.")
+    return SYS_BLOCK / name
+
+
+def volume_id(node):
+    return node["uuid"] or node["partuuid"] or ""
+
+
+def disk_fingerprint(disk, nodes):
+    identifiers = [disk["wwn"], disk["serial"], disk["ptuuid"], *map(volume_id, nodes)]
+    if not any(identifiers):
+        return ""
+    return hashlib.sha256(json.dumps([disk["size"], *identifiers]).encode()).hexdigest()
+
+
+def associate_mounts(nodes, mount_table):
+    by_number = {node["maj:min"]: node for node in nodes}
+    sources = {f"/dev/{node['name']}": node for node in nodes}
+    matches = []
+    for mount in mount_table:
+        node = by_number.get(mount["number"])
+        if not node and mount["source"].startswith("/dev/"):
+            node = sources.get(os.path.realpath(mount["source"]))
+        if node:
+            matches.append({**mount, "volume": volume_id(node)})
+    return matches
+
+
+def discover():
+    columns = "NAME,TYPE,TRAN,MAJ:MIN,FSTYPE,UUID,MODEL,LABEL,SIZE,PARTUUID,PTUUID,SERIAL,WWN"
+    block_devices = json.loads(run("/usr/bin/lsblk", "-J", "-b", "-o", columns).stdout)["blockdevices"]
+    mount_table = list(mounts())
+    disks = []
+    for disk in block_devices:
+        if (disk["type"], disk["tran"]) != ("disk", "usb"):
+            continue
+        sysfs = block_path(disk["name"])
+        try:
+            sequence = (sysfs / "diskseq").read_text().strip()
+        except FileNotFoundError:
+            continue
+        partitions = disk.get("children") or []
+        nodes = [disk, *partitions]
+        found_mounts = associate_mounts(nodes, mount_table)
+        fingerprint = disk_fingerprint(disk, nodes)
+        reasons = []
+        if not fingerprint:
+            reasons.append("The drive has no stable disk or filesystem ID.")
+        if any(node["type"] != "part" or node.get("children") for node in partitions):
+            reasons.append("The drive has a mapped block device. Close it before ejecting.")
+        if not (sysfs / "device/delete").exists():
+            reasons.append("This USB driver does not support software removal.")
+        for mount in found_mounts:
+            target = Path(mount["target"])
+            if target == Path("/") or any(target.is_relative_to(path) for path in SYSTEM_MOUNTS):
+                reasons.append(f"The drive backs a system mount at {target}.")
+                break
+        targets = {m["target"] for m in found_mounts}
+        if any(row["target"] not in targets and any(Path(row["target"]).is_relative_to(t) for t in targets)
+               for row in mount_table):
+            reasons.append("Another filesystem is mounted inside this drive.")
+        if len(targets) != len(found_mounts):
+            reasons.append("The drive has overlapping mounts.")
+        disks.append({
+            "key": f"{disk['name']}:{sequence}", "fingerprint": fingerprint,
+            "name": disk["name"], "model": (disk["model"] or "").strip(),
+            "capacity": disk["size"], "nodes": nodes, "mounts": found_mounts,
+            "blocked": " ".join(reasons),
+        })
+    for disk in disks:
+        if disk["fingerprint"] and sum(d["fingerprint"] == disk["fingerprint"] for d in disks) > 1:
+            disk["blocked"] = "Multiple USB drives have the same disk and filesystem IDs."
+    return disks
+
+
+def relevant_numbers(disk):
+    return {entry["maj:min"] for entry in disk["nodes"]} | {m["number"] for m in disk["mounts"]}
+
+
+def native_number(number):
+    return os.makedev(*map(int, number.split(":")))
+
+
+def path_on_disk(path, disk, ancestor=False):
+    path = Path(path).resolve()
+    for mount in disk["mounts"]:
+        target = Path(mount["target"])
+        if path.is_relative_to(target) or (ancestor and target.is_relative_to(path)):
+            return True
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return False
+    numbers = {native_number(n) for n in relevant_numbers(disk)}
+    return info.st_dev in numbers or (stat.S_ISBLK(info.st_mode) and info.st_rdev in numbers)
+
+
+def docker_inventory(all_containers=False):
+    if not Path(DOCKER).exists() or not Path("/var/run/docker.sock").is_socket():
+        return []
+    args = ["ps", "-q", "--no-trunc"]
+    if all_containers:
+        args.append("-a")
+    ids = run(DOCKER, *args).stdout.split()
+    return json.loads(run(DOCKER, "inspect", *ids).stdout) if ids else []
+
+
+def uses_disk(container, disk, configured=False):
+    numbers = relevant_numbers(disk)
+    pid = container["State"]["Pid"]
+    if pid:
+        try:
+            if any(row["number"] in numbers for row in mounts(pid)):
+                return True
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+    items = container["HostConfig"].get("Devices") or []
+    if any(path_on_disk(item["PathOnHost"], disk) for item in items):
+        return True
+    if configured:
+        return any(path_on_disk(m["Source"], disk, ancestor=True)
+                   for m in container["Mounts"] if m.get("Source"))
+    return False
+
+
+def samba_paths():
+    if not Path(SAMBA).is_file():
+        return []
+    config = run("/sbin/uci", "-q", "show", "samba4", check=False).stdout
+    return re.findall(r"\.path='([^']+)'", config)
+
+
+def samba_active(action):
+    return run(SAMBA, action, check=False).returncode == 0
+
+
+def check_references(disk, current_mounts):
+    numbers = relevant_numbers(disk)
+    values = {native_number(n) for n in numbers}
+    own_namespace = os.readlink("/proc/self/ns/mnt")
+    expected = {(own_namespace, m["target"]) for m in current_mounts}
+    discovered = set()
+    holders = set()
+    scanned = set()
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            namespace = os.readlink(proc / "ns/mnt")
+            if namespace not in scanned:
+                discovered.update((namespace, m["target"]) for m in mounts(proc.name) if m["number"] in numbers)
+                scanned.add(namespace)
+            for path in (proc / "cwd", proc / "root", proc / "exe", *proc.glob("fd/*")):
+                try:
+                    info = path.stat()
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                if info.st_dev in values or (stat.S_ISBLK(info.st_mode) and info.st_rdev in values):
+                    holders.add((proc / "comm").read_text().strip())
+                    break
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    if holders:
+        raise EjectError(f"Drive still in use by {', '.join(sorted(holders))}. Close the files or transfers and retry.")
+    if discovered != expected:
+        raise EjectError("The drive has an unexpected mount. Stop the service using it and retry.")
+    for swap in Path("/proc/swaps").read_text().splitlines()[1:]:
+        if path_on_disk(unescape_path(swap.split()[0]), disk):
+            raise EjectError("The drive is used for swap.")
+    for node in disk["nodes"]:
+        if any((block_path(node["name"]) / "holders").iterdir()):
+            raise EjectError("Another block device is using the USB drive.")
+
+
+def read_json(path):
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return None
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def save_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temp = path.with_suffix(".tmp")
+    with temp.open("w") as out:
+        json.dump(value, out)
+        out.flush()
+        os.fsync(out.fileno())
+    temp.replace(path)
+    sync_directory(path.parent)
+
+
+def mount_id(mount):
+    return [mount["target"], mount["root"], mount["volume"]]
+
+
+def restore_ready(disk, state):
+    if disk["blocked"] or disk["fingerprint"] != state["fingerprint"]:
+        return False
+    mounted = list(map(mount_id, disk["mounts"]))
+    return all(entry in mounted for entry in state["mounts"])
+
+
+def select_disk(key, state, action):
+    disk = next((entry for entry in discover() if entry["key"] == key), None)
+    if not disk:
+        raise EjectError("That drive has disconnected or changed. Refresh and select it again.")
+    if disk["blocked"]:
+        raise EjectError(disk["blocked"])
+    if state and state["fingerprint"] != disk["fingerprint"]:
+        raise EjectError("Finish the pending USB eject before selecting another drive.")
+    if action == "restore" and (not state or not restore_ready(disk, state)):
+        raise EjectError("Reconnect the same USB drive and restore its original mounts first.")
+    return disk
+
+
+def update_disk(disk):
+    current = select_disk(disk["key"], None, "eject")
+    if current["fingerprint"] != disk["fingerprint"]:
+        raise EjectError("The selected device changed during removal.")
+    return current
+
+
+def eject(disk, state):
+    inventory = docker_inventory(all_containers=True)
+    always = [c["Name"].lstrip("/") for c in inventory
+              if c["HostConfig"]["RestartPolicy"]["Name"] == "always" and uses_disk(c, disk, configured=True)]
+    if always:
+        raise EjectError(f"These containers would start without the drive after a reboot: {', '.join(always)}.")
+    if Path("/var/run/docker.sock").is_socket() and Path(DOCKER).exists():
+        root = run(DOCKER, "info", "--format", "{{.DockerRootDir}}").stdout.strip()
+        if root and path_on_disk(root, disk):
+            raise EjectError("Docker stores its data on this drive. Stop Docker before ejecting it.")
+
+    affected = [c for c in inventory if c["State"]["Running"] and uses_disk(c, disk)]
+    paused = [c["Name"].lstrip("/") for c in affected if c["State"].get("Paused")]
+    if paused:
+        raise EjectError(f"Unpause these containers before ejecting: {', '.join(paused)}.")
+    if state is None:
+        samba = {}
+        if any(path_on_disk(path, disk, ancestor=True) for path in samba_paths()):
+            samba = {"enabled": samba_active("enabled"), "running": samba_active("status")}
+        state = {
+            "fingerprint": disk["fingerprint"], "name": disk["name"], "model": disk["model"],
+            "labels": [node["label"] for node in disk["nodes"] if node["label"]],
+            "mounts": list(map(mount_id, disk["mounts"])), "containers": [], "samba": samba,
+        }
+    previous = {app["id"] for app in state["containers"]}
+    state["containers"].extend(
+        {"id": c["Id"], "name": c["Name"].lstrip("/")} for c in affected if c["Id"] not in previous)
+    state["phase"] = "ejecting"
+    save_json(STATE, state)
+
+    if affected:
+        ids = [c["Id"] for c in affected]
+        run(DOCKER, "stop", "--timeout", "90", *ids, timeout=105)
+        stopped = json.loads(run(DOCKER, "inspect", *ids).stdout)
+        forced = [c["Name"].lstrip("/") for c in stopped if c["State"]["ExitCode"] == 137]
+        if forced:
+            raise EjectError(f"Docker forced these containers to exit: {', '.join(forced)}. Review them before retrying.")
+
+    current = update_disk(disk)
+    if current["mounts"] != disk["mounts"]:
+        raise EjectError("The drive's mounts changed during preparation. Check them and retry.")
+    check_references(disk, current["mounts"])
+    if state["samba"].get("enabled"):
+        run(SAMBA, "disable")
+    if state["samba"] and (state["samba"].get("running") or samba_active("status")):
+        run(SAMBA, "stop", timeout=20)
+
+    os.sync()
+    targets = sorted(disk["mounts"], key=lambda m: len(Path(m["target"]).parts), reverse=True)
+    for mount in targets:
+        current = update_disk(disk)
+        if mount not in current["mounts"]:
+            raise EjectError(f"The mount at {mount['target']} changed during removal.")
+        run("/bin/umount", "--", mount["target"], timeout=30)
+    os.sync()
+
+    current = update_disk(disk)
+    if current["mounts"]:
+        raise EjectError("The USB drive was remounted during removal.")
+    check_references(disk, [])
+    sysfs = block_path(current["name"])
+    (sysfs / "device/delete").write_text("1\n")
+    if sysfs.exists():
+        raise EjectError("The unmounted drive is still attached to the kernel.")
+    state["phase"] = "ejected"
+    save_json(STATE, state)
+
+
+def restore(disk, state):
+    state["phase"] = "restoring"
+    save_json(STATE, state)
+    # Docker lists newest first. Start older containers before their newer clients.
+    while state["containers"]:
+        if not restore_ready(update_disk(disk), state):
+            raise EjectError("The original mounts changed during restore.")
+        entry = state["containers"][-1]
+        container = json.loads(run(DOCKER, "inspect", entry["id"]).stdout)[0]
+        if not container["State"]["Running"]:
+            run(DOCKER, "start", entry["id"], timeout=45)
+        state["containers"].pop()
+        save_json(STATE, state)
+    if not restore_ready(update_disk(disk), state):
+        raise EjectError("The original mounts changed during restore.")
+    if state["samba"].get("enabled") and not samba_active("enabled"):
+        run(SAMBA, "enable")
+    if state["samba"].get("running") and not samba_active("status"):
+        run(SAMBA, "start", timeout=20)
+    STATE.unlink()
+    sync_directory(STATE.parent)
+
+
+def disk_usage(mount):
+    try:
+        fd = os.open(mount["target"], os.O_RDONLY | os.O_DIRECTORY)
+    except FileNotFoundError:
+        return {}
+    try:
+        if os.fstat(fd).st_dev != native_number(mount["number"]):
+            return {}
+        usage = os.fstatvfs(fd)
+        return {"used": (usage.f_blocks - usage.f_bfree) * usage.f_frsize,
+                "available": usage.f_bavail * usage.f_frsize}
+    finally:
+        os.close(fd)
+
+
+def describe_disk(disk, containers, shares, samba_running, state):
+    volumes = []
+    for node in disk["nodes"]:
+        source = f"/dev/{node['name']}"
+        linked = [m for m in disk["mounts"] if m["number"] == node["maj:min"] or
+                  (m["source"].startswith("/dev/") and os.path.realpath(m["source"]) == source)]
+        if node["fstype"] or linked:
+            volume = {"label": (node["label"] or "").strip(), "filesystem": node["fstype"] or "",
+                      "partition": source, "mountpoints": [m["target"] for m in linked]}
+            if linked:
+                volume.update(disk_usage(linked[0]))
+            volumes.append(volume)
+    selected = bool(state and state["fingerprint"] == disk["fingerprint"])
+    return {
+        "key": disk["key"], "device": f"/dev/{disk['name']}", "model": disk["model"],
+        "capacity": disk["capacity"], "volumes": volumes, "blocked": disk["blocked"],
+        "containers": [c["Name"].lstrip("/") for c in containers if uses_disk(c, disk)],
+        "samba": samba_running and any(path_on_disk(p, disk, ancestor=True) for p in shares),
+        "selected": selected, "restoreReady": selected and restore_ready(disk, state),
+    }
+
+
+def try_lock():
+    fd = os.open(LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def status():
+    fd = try_lock()
+    if fd is None:
+        return {"busy": True}
+    os.close(fd)
+    state = read_json(STATE)
+    inventory = discover()
+    error = (read_json(ERROR) or {}).get("message", "")
+    if not error and state and state["phase"] in ("ejecting", "restoring"):
+        error = "The previous operation was interrupted. Check the drive and retry."
+    containers = docker_inventory() if inventory else []
+    shares = samba_paths() if inventory else []
+    samba_running = bool(shares) and samba_active("status")
+    drives = [describe_disk(disk, containers, shares, samba_running, state) for disk in inventory]
+    pending = None
+    if state:
+        pending = {
+            "name": ", ".join(state["labels"]) or state["model"] or f"/dev/{state['name']}",
+            "safe": state["phase"] == "ejected" and not any(d["selected"] for d in drives),
+            "mountpoints": [m[0] for m in state["mounts"]],
+            "restore": [app["name"] for app in reversed(state["containers"])],
+            "restoreSamba": bool(state["samba"].get("running")),
+        }
+    return {"disks": drives, "pending": pending, "error": error}
+
+
+def job(action, key):
+    try:
+        state = read_json(STATE)
+        disk = select_disk(key, state, action)
+        (eject if action == "eject" else restore)(disk, state)
+    except (EjectError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        save_json(ERROR, {"message": str(exc)})
+
+
+def request(action, key):
+    fd = try_lock()
+    if fd is None:
+        return {"busy": True}
+    try:
+        disk = select_disk(key, read_json(STATE), action)
+        ERROR.unlink(missing_ok=True)
+        subprocess.Popen([sys.executable, __file__, "worker", action, disk["key"]],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True, pass_fds=(fd,))
+    finally:
+        os.close(fd)
+    return {"busy": True}
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    args = sys.argv[1:]
+    try:
+        if args == ["list"]:
+            print(json.dumps({"status": {}, "eject": {"device": ""}, "restore": {"device": ""}}))
+        elif args == ["call", "status"]:
+            print(json.dumps(status()))
+        elif args in (["call", "eject"], ["call", "restore"]):
+            print(json.dumps(request(args[1], json.load(sys.stdin).get("device"))))
+        elif len(args) == 3 and args[0] == "worker" and args[1] in ("eject", "restore"):
+            job(args[1], args[2])
+        else:
+            sys.exit(1)
+    except (EjectError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        print(json.dumps({"error": str(exc)}))
