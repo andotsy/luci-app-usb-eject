@@ -59,7 +59,8 @@ class UsbEjectTests(unittest.TestCase):
         ]
         self.patching = patch.multiple(
             app, SYS_BLOCK=self.sysfs, STATE=self.work / "session.json",
-            run=self.run_command, mounts=self.current_mounts,
+            DOCKER=str(self.work / "unused-docker"), run=self.run_command,
+            mounts=self.current_mounts,
         )
         self.patching.start()
         self.addCleanup(self.patching.stop)

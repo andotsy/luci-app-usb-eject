@@ -8,7 +8,7 @@ PKG_MAINTAINER:=andotsy
 
 LUCI_TITLE:=LuCI safe eject for USB storage
 LUCI_DESCRIPTION:=Safely remove USB disks and restore their Docker containers and Samba shares.
-LUCI_DEPENDS:=+luci-base +luci-mod-system +lsblk +python3
+LUCI_DEPENDS:=+luci-base +luci-mod-system +lsblk +python3-light
 LUCI_PKGARCH:=all
 LUCI_URL:=https://github.com/andotsy/luci-app-usb-eject
 
